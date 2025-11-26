@@ -6,7 +6,6 @@ const HEADERS = {
 };
 
 exports.handler = async (event, context) => {
-    // Permitir CORS
     if (event.httpMethod === 'OPTIONS') {
         return {
             statusCode: 200,
@@ -19,99 +18,47 @@ exports.handler = async (event, context) => {
         };
     }
 
-    const { url, type = 'list', ids } = JSON.parse(event.body || '{}');
+    const { url, type = 'count', startIndex = 0, count = 12 } = JSON.parse(event.body || '{}');
 
-    if (!url && !ids) {
+    if (!url) {
         return {
             statusCode: 400,
-            body: JSON.stringify({ error: 'URL or IDs required' })
+            headers: { 'Access-Control-Allow-Origin': '*' },
+            body: JSON.stringify({ error: 'URL required' })
         };
     }
 
     try {
-        if (type === 'list') {
-            // Modo Lista: Obtener IDs de posts desde el perfil
-            // Ejemplo URL: https://fapello.com/username/
-            const response = await axios.get(url, { headers: HEADERS });
-            const $ = cheerio.load(response.data);
-            const links = [];
+        // Asegurar que la URL termina en /
+        const baseUrl = url.endsWith('/') ? url : url + '/';
 
-            // Buscar enlaces a posts. El patrón suele ser href="https://fapello.com/username/123/"
-            // Ajustar selector según el HTML real (basado en el script python, busca 'a' con href que coincida)
-            // En el script python: all_href_links = soup.find_all('a', href = re_compile(url))
-            // Aquí simplificamos buscando enlaces que contengan la base de la URL y terminen en número
-
-            $('a').each((i, el) => {
-                const href = $(el).attr('href');
-                if (href && href.includes(url)) {
-                    // Limpiar y validar si es un post (termina en número)
-                    const parts = href.split('/').filter(Boolean);
-                    const lastPart = parts[parts.length - 1];
-                    if (!isNaN(lastPart)) {
-                        links.push({
-                            id: lastPart,
-                            url: href,
-                            thumbnail: $(el).find('img').attr('src') // Intentar capturar thumbnail si existe dentro del <a>
-                        });
-                    }
-                }
-            });
-
-            // Eliminar duplicados
-            const uniqueLinks = Array.from(new Set(links.map(l => l.id)))
-                .map(id => links.find(l => l.id === id));
-
+        if (type === 'count') {
+            // Obtener el número total de posts
+            const totalPosts = await getTotalPostCount(baseUrl);
             return {
                 statusCode: 200,
                 headers: { 'Access-Control-Allow-Origin': '*' },
-                body: JSON.stringify({ data: uniqueLinks })
+                body: JSON.stringify({ total: totalPosts })
             };
-
-        } else if (type === 'details') {
-            // Modo Detalles: Obtener media directo de una lista de URLs de posts
-            // ids es un array de URLs de posts: ["https://fapello.com/user/1/", ...]
-
-            const mediaPromises = ids.map(async (postUrl) => {
-                try {
-                    const response = await axios.get(postUrl, { headers: HEADERS });
-                    const $ = cheerio.load(response.data);
-
-                    // Buscar video o imagen
-                    // Python: file_element = soup.find("div", class_="flex justify-between items-center")
-                    // if 'type="video/mp4' ...
-
-                    const fileDiv = $('div.flex.justify-between.items-center');
-                    let mediaUrl = null;
-                    let mediaType = null;
-
-                    const videoSource = fileDiv.find('source').attr('src');
-                    const imageSource = fileDiv.find('img').attr('src');
-
-                    if (videoSource) {
-                        mediaUrl = videoSource;
-                        mediaType = 'video';
-                    } else if (imageSource) {
-                        mediaUrl = imageSource;
-                        mediaType = 'image';
-                    }
-
-                    return { postUrl, mediaUrl, mediaType };
-                } catch (e) {
-                    console.error(`Error scraping ${postUrl}:`, e.message);
-                    return { postUrl, error: e.message };
-                }
-            });
+        } else if (type === 'media') {
+            // Obtener medios de posts específicos
+            const mediaPromises = [];
+            for (let i = startIndex; i < startIndex + count; i++) {
+                mediaPromises.push(getMediaFromPost(baseUrl + i + '/'));
+            }
 
             const results = await Promise.all(mediaPromises);
+            const validResults = results.filter(r => r.mediaUrl !== null);
 
             return {
                 statusCode: 200,
                 headers: { 'Access-Control-Allow-Origin': '*' },
-                body: JSON.stringify({ data: results })
+                body: JSON.stringify({ data: validResults })
             };
         }
 
     } catch (error) {
+        console.error('Error:', error);
         return {
             statusCode: 500,
             headers: { 'Access-Control-Allow-Origin': '*' },
@@ -119,3 +66,105 @@ exports.handler = async (event, context) => {
         };
     }
 };
+
+async function getTotalPostCount(baseUrl) {
+    try {
+        const response = await axios.get(baseUrl, { headers: HEADERS });
+        const $ = cheerio.load(response.data);
+
+        // Buscar todos los enlaces que coincidan con el patrón baseUrl + número
+        let maxNumber = 0;
+
+        $('a').each((i, el) => {
+            const href = $(el).attr('href');
+            if (href && href.includes(baseUrl)) {
+                const parts = href.split('/').filter(Boolean);
+                const lastPart = parts[parts.length - 1];
+                const num = parseInt(lastPart);
+                if (!isNaN(num) && num > maxNumber) {
+                    maxNumber = num;
+                }
+            }
+        });
+
+        // Si no encontramos nada en el HTML (porque es dinámico), 
+        // intentamos probar URLs hasta encontrar el límite
+        if (maxNumber === 0) {
+            maxNumber = await findMaxPostByProbing(baseUrl);
+        }
+
+        return maxNumber + 1; // +1 porque los índices empiezan en 0
+    } catch (error) {
+        console.error('Error getting count:', error);
+        // Si falla, intentamos probar
+        return await findMaxPostByProbing(baseUrl);
+    }
+}
+
+async function findMaxPostByProbing(baseUrl) {
+    // Probar algunos índices comunes para estimar
+    const testIndices = [0, 10, 50, 100, 200];
+    let maxFound = 0;
+
+    for (const index of testIndices) {
+        try {
+            const response = await axios.get(baseUrl + index + '/', {
+                headers: HEADERS,
+                timeout: 3000,
+                validateStatus: (status) => status < 500
+            });
+            if (response.status === 200) {
+                maxFound = index;
+            }
+        } catch (e) {
+            // Si falla, asumimos que no existe
+            break;
+        }
+    }
+
+    // Retornar un estimado conservador
+    return Math.max(maxFound, 50);
+}
+
+async function getMediaFromPost(postUrl) {
+    try {
+        const response = await axios.get(postUrl, {
+            headers: HEADERS,
+            timeout: 5000,
+            validateStatus: (status) => status < 500
+        });
+
+        if (response.status !== 200) {
+            return { postUrl, mediaUrl: null, mediaType: null };
+        }
+
+        const $ = cheerio.load(response.data);
+
+        // Buscar video o imagen
+        let mediaUrl = null;
+        let mediaType = null;
+
+        // Intentar encontrar video
+        const videoSource = $('video source').attr('src') || $('source[type*="video"]').attr('src');
+        if (videoSource) {
+            mediaUrl = videoSource;
+            mediaType = 'video';
+        } else {
+            // Buscar imagen principal (no la foto de perfil)
+            // La imagen principal suele estar en un contenedor específico
+            const mainImage = $('div.flex.justify-between.items-center img').attr('src')
+                || $('img[loading="lazy"]').first().attr('src')
+                || $('img').not('[alt*="avatar"]').not('[alt*="profile"]').first().attr('src');
+
+            if (mainImage && !mainImage.includes('avatar') && !mainImage.includes('profile')) {
+                mediaUrl = mainImage;
+                mediaType = 'image';
+            }
+        }
+
+        return { postUrl, mediaUrl, mediaType };
+    } catch (e) {
+        console.error(`Error scraping ${postUrl}:`, e.message);
+        return { postUrl, mediaUrl: null, mediaType: null, error: e.message };
+    }
+}
