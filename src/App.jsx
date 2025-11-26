@@ -2,12 +2,15 @@ import { useState } from 'react'
 import SearchBar from './components/SearchBar'
 import MediaGrid from './components/MediaGrid'
 import TokenDisplay from './components/TokenDisplay'
+import { downloadAllAsZip } from './lib/zipDownloader'
 import './index.css'
 
 function App() {
   const [mediaItems, setMediaItems] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
+  const [downloadingZip, setDownloadingZip] = useState(false)
+  const [currentUrl, setCurrentUrl] = useState('')
 
   // Mock tokens for now until Supabase is fully connected
   const [tokens, setTokens] = useState(10)
@@ -21,6 +24,7 @@ function App() {
     setLoading(true)
     setError(null)
     setMediaItems([])
+    setCurrentUrl(url)
 
     try {
       // 1. Obtener el total de posts
@@ -64,6 +68,21 @@ function App() {
     }
   }
 
+  const handleDownloadAll = async () => {
+    if (mediaItems.length === 0) return
+
+    setDownloadingZip(true)
+    try {
+      const profileName = currentUrl.split('/').filter(Boolean).pop()
+      await downloadAllAsZip(mediaItems, profileName)
+    } catch (error) {
+      setError("Error al crear el archivo ZIP: " + error.message)
+    } finally {
+      setDownloadingZip(false)
+    }
+  }
+
+
   return (
     <div className="app-container">
       <header style={{ padding: '2rem 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -79,7 +98,12 @@ function App() {
           {error && <p style={{ color: '#ef4444', marginTop: '1rem' }}>{error}</p>}
         </div>
 
-        <MediaGrid items={mediaItems} loading={loading} />
+        <MediaGrid
+          items={mediaItems}
+          loading={loading}
+          onDownloadAll={handleDownloadAll}
+          downloadingZip={downloadingZip}
+        />
       </main>
     </div>
   )

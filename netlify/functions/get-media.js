@@ -2,7 +2,10 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 
 const HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.5",
+    "Referer": "https://fapello.com/"
 };
 
 exports.handler = async (event, context) => {
@@ -29,11 +32,9 @@ exports.handler = async (event, context) => {
     }
 
     try {
-        // Asegurar que la URL termina en /
         const baseUrl = url.endsWith('/') ? url : url + '/';
 
         if (type === 'count') {
-            // Obtener el número total de posts
             const totalPosts = await getTotalPostCount(baseUrl);
             return {
                 statusCode: 200,
@@ -41,10 +42,9 @@ exports.handler = async (event, context) => {
                 body: JSON.stringify({ total: totalPosts })
             };
         } else if (type === 'media') {
-            // Obtener medios de posts específicos
             const mediaPromises = [];
             for (let i = startIndex; i < startIndex + count; i++) {
-                mediaPromises.push(getMediaFromPost(baseUrl + i + '/'));
+                mediaPromises.push(getMediaFromPost(baseUrl, i));
             }
 
             const results = await Promise.all(mediaPromises);
@@ -67,70 +67,44 @@ exports.handler = async (event, context) => {
     }
 };
 
+// Replicando exactamente get_Fapello_files_number del script Python
 async function getTotalPostCount(baseUrl) {
     try {
-        const response = await axios.get(baseUrl, { headers: HEADERS });
+        const response = await axios.get(baseUrl, { headers: HEADERS, timeout: 10000 });
         const $ = cheerio.load(response.data);
 
-        // Buscar todos los enlaces que coincidan con el patrón baseUrl + número
+        // Python: all_href_links = soup.find_all('a', href = re_compile(url))
         let maxNumber = 0;
 
         $('a').each((i, el) => {
             const href = $(el).attr('href');
             if (href && href.includes(baseUrl)) {
-                const parts = href.split('/').filter(Boolean);
-                const lastPart = parts[parts.length - 1];
-                const num = parseInt(lastPart);
-                if (!isNaN(num) && num > maxNumber) {
-                    maxNumber = num;
+                const linkHrefStripped = href.replace(/\/$/, ''); // rstrip('/')
+                const linkHrefNumeric = linkHrefStripped.split('/').pop();
+                if (/^\d+$/.test(linkHrefNumeric)) {
+                    const num = parseInt(linkHrefNumeric);
+                    if (num > maxNumber) {
+                        maxNumber = num;
+                    }
                 }
             }
         });
 
-        // Si no encontramos nada en el HTML (porque es dinámico), 
-        // intentamos probar URLs hasta encontrar el límite
-        if (maxNumber === 0) {
-            maxNumber = await findMaxPostByProbing(baseUrl);
-        }
-
-        return maxNumber + 1; // +1 porque los índices empiezan en 0
+        return maxNumber > 0 ? maxNumber + 1 : 0;
     } catch (error) {
-        console.error('Error getting count:', error);
-        // Si falla, intentamos probar
-        return await findMaxPostByProbing(baseUrl);
+        console.error('Error getting count:', error.message);
+        return 0;
     }
 }
 
-async function findMaxPostByProbing(baseUrl) {
-    // Probar algunos índices comunes para estimar
-    const testIndices = [0, 10, 50, 100, 200];
-    let maxFound = 0;
+// Replicando exactamente get_Fapello_file_url del script Python
+async function getMediaFromPost(baseUrl, index) {
+    const postUrl = baseUrl + index + '/';
 
-    for (const index of testIndices) {
-        try {
-            const response = await axios.get(baseUrl + index + '/', {
-                headers: HEADERS,
-                timeout: 3000,
-                validateStatus: (status) => status < 500
-            });
-            if (response.status === 200) {
-                maxFound = index;
-            }
-        } catch (e) {
-            // Si falla, asumimos que no existe
-            break;
-        }
-    }
-
-    // Retornar un estimado conservador
-    return Math.max(maxFound, 50);
-}
-
-async function getMediaFromPost(postUrl) {
     try {
         const response = await axios.get(postUrl, {
             headers: HEADERS,
-            timeout: 5000,
+            timeout: 10000,
             validateStatus: (status) => status < 500
         });
 
@@ -140,31 +114,36 @@ async function getMediaFromPost(postUrl) {
 
         const $ = cheerio.load(response.data);
 
-        // Buscar video o imagen
-        let mediaUrl = null;
-        let mediaType = null;
+        // Python: file_element = soup.find("div", class_="flex justify-between items-center")
+        const fileElement = $('div.flex.justify-between.items-center');
 
-        // Intentar encontrar video
-        const videoSource = $('video source').attr('src') || $('source[type*="video"]').attr('src');
-        if (videoSource) {
-            mediaUrl = videoSource;
-            mediaType = 'video';
+        if (fileElement.length === 0) {
+            return { postUrl, mediaUrl: null, mediaType: null };
+        }
+
+        const fileElementHtml = fileElement.html();
+
+        // Python: if 'type="video/mp4' in str(file_element):
+        if (fileElementHtml && fileElementHtml.includes('type="video/mp4')) {
+            const videoUrl = fileElement.find('source').attr('src');
+            if (videoUrl) {
+                return { postUrl, mediaUrl: videoUrl, mediaType: 'video' };
+            }
         } else {
-            // Buscar imagen principal (no la foto de perfil)
-            // La imagen principal suele estar en un contenedor específico
-            const mainImage = $('div.flex.justify-between.items-center img').attr('src')
-                || $('img[loading="lazy"]').first().attr('src')
-                || $('img').not('[alt*="avatar"]').not('[alt*="profile"]').first().attr('src');
-
-            if (mainImage && !mainImage.includes('avatar') && !mainImage.includes('profile')) {
-                mediaUrl = mainImage;
-                mediaType = 'image';
+            // Python: file_url = file_element.find("img").get("src")
+            const imageUrl = fileElement.find('img').attr('src');
+            if (imageUrl) {
+                // Verificar que la URL contenga el nombre del modelo (para evitar fotos de perfil)
+                const modelName = baseUrl.split('/').filter(Boolean).pop();
+                if (imageUrl.includes(modelName)) {
+                    return { postUrl, mediaUrl: imageUrl, mediaType: 'image' };
+                }
             }
         }
 
-        return { postUrl, mediaUrl, mediaType };
+        return { postUrl, mediaUrl: null, mediaType: null };
     } catch (e) {
         console.error(`Error scraping ${postUrl}:`, e.message);
-        return { postUrl, mediaUrl: null, mediaType: null, error: e.message };
+        return { postUrl, mediaUrl: null, mediaType: null };
     }
 }
